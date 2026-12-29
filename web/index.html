@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HOMMIE</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <canvas id="c" width="720" height="1080"></canvas>
+
+    <main>
+        <div id="log"></div>
+        <input id="q" placeholder="Ask me anything">
+        <div>
+            <button id="mic">Talk (6S)</button>
+            <label><input type="checkbox" id="voice" checked> Voice</label>
+        </div>
+    </main>
+
+    <dialog id="ask">
+        <h3>Allow this action</h3>
+        <pre id="what"></pre>
+        <button id="no" autofocus>Deny</button>
+        <button id="yes">Allow</button>
+    </dialog>
+
+    <script src="script.js"></script>
+</body>
+</html>
