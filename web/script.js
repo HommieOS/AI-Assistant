@@ -60,7 +60,7 @@ function frame(ms){
         q[0]+=(q[0]-512)*.025*breath*w.chest+yaw*w.face+sway*w.sway;
         q[1]+=-4*breath*w.lift+nod*w.head+mouth*6*w.mouth;
         pos[k]=q[0];pos[k+1]=q[1]});
-    const close=state=='idle'?0:1, z=spring('z',close?2.3:1,6,dt), cy=spring('cy',close?340:768,6,dt);
+    const close=state=='idle'?0:1, z=spring('z',close?1.5:1,6,dt), cy=spring('cy',close?520:768,6,dt);
     gl.bindBuffer(gl.ARRAY_BUFFER,posBuf);gl.bufferSubData(gl.ARRAY_BUFFER,0,pos);
     gl.uniform3f(U('cam'),512,cy,z);gl.uniform1f(U('blink'),blink);
     gl.uniform2f(U('gaze'),spring('gx',think?3:look[0]*2,200,dt),spring('gy',think?-2:look[1]*1.5,200,dt));
@@ -70,20 +70,64 @@ const img=new Image();img.onload=()=>{gl.bindTexture(gl.TEXTURE_2D,gl.createText
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,true);
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
-    requestAnimationFrame(frame)};img.src='character.png';
-    const api=(path,body={})=>fetch(path,{method:'POST',headers:{'x-Token':token},body:JSON.stringify(body)}).then(r=>r.json());
-    function show(who,text){$('log').append(who+': '+text+'\n\n');$('log').scrollTop=1e9}
-    function reply(text){show('HOMMIE',text);state='talking';
-        const done=()=>{if(state=='talking')state='idle'};
-        if(!$('voice').checked)return setTimeout(done,Math.min(6000,1000+text.length*30));
-        const u=new SpeechSynthesisUtterance(text.slice(0,600));u.onboundary=()=>word=1;u.onend=u.onerror=done;
-        speechSynthesis.cancel();speechSynthesis.speak(u);window.speaking=u}
-    async function poll(){try{for(const e of await api('/poll')){
-        if(e.type=='state')state=e.text;else if(e.type=='you')show('You',e.text);else if(e.type=='ai')reply(e.text);
-        else if(e.type=='reminder')show('Reminder',e.text);else{$('what').textContent=e.text;$('ask').showModal()}}}catch(err){console.error(err)}
-    setTimeout(poll,300)}
-    const answer=ok=>{$('ask').close();api('/confirm',{ok})};
-    $('yes').onclick=()=>answer(true);$('no').onclick=()=>answer(false);$('ask').oncancel=()=>api('/confirm',{ok:false});
-    $('q').onkeydown=e=>{const text=$('q').value.trim();if(e.key!='Enter'||!text||state!='idle')return;show('You',text);state='thinking';$('q').value='';api('/ask',{text})};
-    $('mic').onclick=()=>{if(state=='idle'){state='listening';api('/listen')}};
-    poll();
+    requestAnimationFrame(frame)};
+img.src='character.png';
+const api=(path,body={})=>fetch(path,{method:'POST',headers:{'X-Token':token},body:JSON.stringify(body)}).then(r=>r.json());
+// ---------------- interface ---------
+const names={idle:'Ready to chat',listening:'Listening...',thinking:'Thinking...',talking:'Speaking'};
+setInterval(()=>$('status').textContent=names[state],200);
+function show(who,text){
+    $('welcome').hidden=true;
+    const m=document.createElement('div');
+    m.className='msg'+(who=='You'?' you':'');
+    m.textContent=who=='Reminder'?'Reminder: '+text:text;
+    $('log').append(m);
+    $('chat').scrollTop=1e9;
+}
+function reply(text){
+    show('AI',text);state='talking'
+    const done=()=>state='idle';
+    if(!$('voice').checked)return setTimeout(done,Math.min(6000,1000+text.length*30));
+    const u=new SpeechSynthesisUtterance(text.slice(0,600));
+    u.onboundary=()=>word=1;u.onend=u.onerror=done;
+    speechSynthesis.cancel();speechSynthesis.speak(u);window.speaking=u;
+}
+function online(ok){
+    $('online').textContent=ok?'Hommie is Online':'Hommie is Offline';
+    $('online').classList.toggle('off',!ok);
+}
+async function poll() {
+    try{
+        for(const e of await api('/poll')){
+            if(e.type=='state')state=e.text;
+            else if(e.type=='you')show('You',e.text);
+            else if(e.type=='ai')reply(e.text);
+            else if(e.type=='reminder')show('Reminder',e.text);
+            else{$('what').textContent=e.text;$('ask').showModal()}
+        }
+        online(true);
+    }catch{online(false)}
+    setTimeout(poll,300);
+}
+function send(text){
+    text=text.trim();
+    if(!text||state!='idle')return;
+    show('You',text);state='thinking';$('q').value='';api('/ask',{text});
+}
+function talk(){if(state=='idle'){state='listening';api('/listen')}}
+const answer=ok=>{$('ask').close();api('/confirm',{ok})};
+$('yes').onclick=()=>answer(true);
+$('no').onclick=()=>answer(false);
+$('ask').oncancel=()=>api('/confirm',{ok:false});
+$('q').onkeydown=e=>{if(e.key=='Enter')send($('q').value)};
+$('send').onclick=()=>send($('q').value);
+$('mic').onclick=talk;
+for(const b of document.querySelectorAll('[data-ask]'))b.onclick=()=>{
+    const a=b.dataset.ask;
+    if(a=='voice')talk();else if(a)send(a);else $('q').focus();
+};
+$('gear').onclick=()=>$('settings').showModal();
+$('done').onclick=()=>$('settings').close();
+$('clear').onclick=()=>{$('log').textContent='';$('welcome').hidden=false;$('settings').close()};
+$('quiet').onclick=()=>{speechSynthesis.cancel();state='idle'};
+poll();
