@@ -1,26 +1,17 @@
 """Hommie AI: A lightweight desktop assistant for Windows and Linux(cloud brain)."""
-import base64,io,json,os,platform,queue,shutil,sqlite3,subprocess
+import base64,io,json,os,platform,queue,shutil,signal,subprocess
 import sys,tempfile,threading,time,wave,webbrowser
 from datetime import datetime,timedelta
 from pathlib import Path
 
 from openai import OpenAI
 
-CHAT_MODEL = os.getenv("CHAT_MODEL","openai/gpt-oss-120b")
-VISION_MODEL = os.getenv("VISION_MODEL","qwen/qwen3.8-27b")
-STT_MODEL = os.getenv("STT_MODEL","whisper-large-v3-turbo")
+from config import (API_KEY, BASE_URL, CHAT_MODEL, DATA, DB_PATH, HISTORY_TURNS, MAX_STEPS, MAX_TOKENS, OLD_DB, 
+                    RECORD_SECONDS, STT_MODEL, TEXT_TYPES, TRASH, VISION_MODEL)
+from memory.database import connect
 HOME = Path.home().resolve()
-DATA = HOME/"HOMMIE"
-TRASH = DATA/"trash"
-TRASH.mkdir(parents=True,exist_ok=True)
-TEXT_TYPES = {".txt",".md",".py",".js",".rs",".ts",".jsx",".html",".css",".json",".csv"}
 client = None
-db = sqlite3.connect(DATA/"memory.db",check_same_thread=False)
-db.executescript("""
-CREATE TABLE IF NOT EXISTS facts(id INTEGER PRIMARY KEY,fact TEXT);
-CREATE TABLE IF NOT EXISTS reminders(id INTEGER PRIMARY KEY, due REAL, note TEXT);
-CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(path,body);
-""")
+db = connect(DB_PATH, OLD_DB)
 # Repair the facts table created by the earlier, broken schema (keeps saved facts).
 if "id" not in [c[1] for c in db.execute("PRAGMA table_info(facts)")]:
     db.executescript("""
@@ -45,7 +36,14 @@ def safe(path):
         raise ValueError("Only files inside your home folder are allowed.")
     if p != HOME and any(x.startswith(".") for x in p.relative_to(HOME).parts):
         raise ValueError("Hidden files and folders are off limits.")
+    if p == DATA or DATA in p.parents:
+        raise ValueError("The assistant's own data is off limits.")
     return p
+
+def is_link(path):
+    """True if the path itself is a symlink (safe() follows links to their target)."""
+    p = Path(path).expanduser()
+    return (p if p.is_absolute() else HOME/p).is_symlink()
 
 def walk(folder):
     skip = {"node_modules","venv","__pycache__","AppData"}
@@ -94,6 +92,8 @@ def write_file(path, content):
 
 def move_file(source, destination):
     src, dst = safe(source), safe(destination)
+    if is_link(source):
+        return "That is a link. I won't move or delete it."
     if dst.is_dir():
         dst = dst / src.name
     if dst.exists():
@@ -105,6 +105,9 @@ def delete_file(path):
     p = safe(path)
     if p == HOME:
         return "Refusing to delete the home folder"
+    if is_link(path):
+        return "That is a link. I won't move or delete it."
+    TRASH.mkdir(parents=True, exist_ok=True)
     target = TRASH / f"{time.time_ns()}_{p.name}"
     shutil.move(str(p), str(target))
     return f"Moved to the Assistant`s trash: {target}"
@@ -113,7 +116,7 @@ def open_target(target):
     """Open a website, file, or application."""
     if target.startswith(("http://","https://")):
         webbrowser.open(target)
-    elif shutil.which(target):
+    elif os.path.basename(target) == target and shutil.which(target):
         subprocess.Popen([shutil.which(target)])
     else:
         p = safe(target)
@@ -125,10 +128,30 @@ def open_target(target):
             subprocess.Popen(["xdg-open", str(p)])
     return f"Opened {target}"
 
+def kill_tree(p):
+    """Stop a command and every program it started."""
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                           capture_output=True)
+        else:
+            os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass  # it has already finished
+
 def run_command(command):
-    r = subprocess.run(command, shell=True, capture_output=True, text=True,
-                       timeout=60, cwd=HOME, errors="replace")
-    return (r.stdout + r.stderr)[-3000:] or f"Done (exit code {r.returncode})."
+    p = subprocess.Popen(command, shell=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True, cwd=HOME,
+                         errors="replace", start_new_session=os.name != "nt")
+    try:
+        out, err = p.communicate(timeout=60)
+    except BaseException:  # timeout or Ctrl+C
+        kill_tree(p)
+        raise
+    output = (out + err)[-3000:]
+    if p.returncode:
+        output += f"\n(exit code {p.returncode})"
+    return output or "Done (exit code 0)."
 
 def web_search(query):
     from ddgs import DDGS
@@ -150,11 +173,15 @@ def forget(text):
 def index_folder(folder):
     count = 0
     for p in walk(folder):
-        if p.suffix.lower() in TEXT_TYPES and p.stat().st_size < 200_000:
-            sql("DELETE FROM docs WHERE path=?", (str(p),))
-            sql("INSERT INTO docs VALUES(?,?)",
-                (str(p), p.read_text(encoding="utf-8", errors="ignore")))
-            count += 1
+        try:
+            if p.suffix.lower() not in TEXT_TYPES or p.stat().st_size >= 200_000:
+                continue
+            body = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        sql("DELETE FROM docs WHERE path=?", (str(p),))
+        sql("INSERT INTO docs VALUES(?,?)", (str(p), body))
+        count += 1
 
     return f"Indexed {count} files"
 
@@ -195,7 +222,10 @@ def brand_images(folder, watermark="Hommie Designs", max_size=1600):
     """Make resized, watermarked copies. Originals are never changed."""
     from PIL import Image, ImageDraw, ImageFont, ImageOps
     src = safe(folder)
-    out = src / "branded"
+    out = safe(src / "branded")  # refuse a link that leads outside home
+    max_size = int(float(max_size))  # fail clearly, before touching any image
+    if max_size < 1:
+        raise ValueError("max_size must be at least 1.")
     out.mkdir(exist_ok=True)
     count = skipped = 0
     for p in src.iterdir():
@@ -206,7 +236,7 @@ def brand_images(folder, watermark="Hommie Designs", max_size=1600):
             with Image.open(p) as original:
                 # apply the camera's rotation so photos aren't sideways
                 im = ImageOps.exif_transpose(original).convert("RGBA")
-            im.thumbnail((int(max_size), int(max_size)))
+            im.thumbnail((max_size, max_size))
             layer = Image.new("RGBA", im.size)
             font = ImageFont.load_default(size=max(14, im.width // 30))
             ImageDraw.Draw(layer).text(
@@ -218,7 +248,7 @@ def brand_images(folder, watermark="Hommie Designs", max_size=1600):
                 out / f"{p.stem}_{p.suffix[1:].lower()}.jpg", quality=90
             )
             count += 1
-        except (OSError, ValueError):
+        except (OSError, ValueError, Image.DecompressionBombError):
             skipped += 1
     note = f" Skipped {skipped} unreadable file(s)." if skipped else ""
     return f"Saved {count} image(s) in {out}.{note}"
@@ -248,10 +278,11 @@ TOOLS = {
     "brand_images": (brand_images, "Resize and watermark a folder of images",
                     ["folder"], ["watermark", "max_size"], True),
 }
+TYPES = {"minutes": "number", "max_size": "integer"}  # everything else is text
 SCHEMAS = [{"type": "function", "function": {
     "name": n, "description": d, "parameters": {
         "type": "object", "required": req,
-        "properties": {a: {"type": "string"} for a in req + opt}
+        "properties": {a: {"type": TYPES.get(a, "string")} for a in req + opt}
     }
 }}
     for n, (_, d, req, opt, _) in TOOLS.items()]
@@ -277,24 +308,28 @@ class Assistant:
             func, _, _, _, risky = TOOLS[name]
             args = json.loads(raw or "{}")
             if risky and not self.confirm(
-                f"{name}\n{json.dumps(args, indent=2)}"
+                f"{name}\n{json.dumps(args, indent=2, ensure_ascii=False)}"
             ):
                 return "The user refused this action."
             return str (func(**args))
         except Exception as e:
             return F"Error: {e}"
 
-    def ask(self, text):
+    def ask(self, text, stop=None):
+        def check():
+            if stop and stop.is_set():
+                raise InterruptedError("cancelled")
         if not text.strip():  # silence can give an empty transcript
             return "I didn't catch that."
         start = len(self.history)
         self.history.append({"role": "user", "content": text})
         try:
-            for _ in range(6):
+            for _ in range(MAX_STEPS):
                 msg = client.chat.completions.create(
-                    model=CHAT_MODEL, tools=SCHEMAS, max_tokens=1500,
+                    model=CHAT_MODEL, tools=SCHEMAS, max_tokens=MAX_TOKENS,
                     messages=[{"role": "system", "content": self.system()},
                             *self.history]).choices[0].message
+                check()
                 entry = {"role": "assistant", "content": msg.content or ""}
                 if msg.tool_calls:
                     entry["tool_calls"] = [c.model_dump() for c in msg.tool_calls]
@@ -302,13 +337,29 @@ class Assistant:
                 if not msg.tool_calls:
                     return msg.content or "(no reply)"
                 for c in msg.tool_calls:
+                    check()
                     self.history.append({
                         "role": "tool", "tool_call_id": c.id,
                         "content": self.use_tools(c.function.name,
                                                   c.function.arguments)
                     })
-            return "I stopped after 6 steps. Tell me to continue if needed."
+            return "I stopped after several steps. Tell me to continue if needed."
         except Exception as e:
+            if any(m["role"] == "tool" for m in self.history[start:]):
+                # keep the record, so actions already taken are not repeated,
+                # but shorten the results in case their size caused the failure
+                for m in self.history[start:]:
+                    if m["role"] == "tool":
+                        m["content"] = m["content"][:200]
+                done = {m.get("tool_call_id") for m in self.history[start:]}
+                for m in self.history[start:]:  # fill in calls that never ran
+                    for c in m.get("tool_calls", []):
+                        if c["id"] not in done:
+                            self.history.append({"role": "tool",
+                                "tool_call_id": c["id"], "content": "Not run."})
+                self.history.append({"role": "assistant",
+                                     "content": f"Failed after the tools above ran: {e}"})
+                return f"Request failed after some actions had already run: {e}"
             del self.history[start:]
             return f"Request failed: {e}"
         finally:
@@ -317,16 +368,18 @@ class Assistant:
     def trim(self):
         """Keep the last 3 exchanges so free-tier token limits last."""
         users = [i for i, m in enumerate(self.history) if m["role"] == "user"]
-        if len(users) > 3:
-            self.history = self.history[users[-3]:]
+        if len(users) > HISTORY_TURNS:
+            self.history = self.history[users[-HISTORY_TURNS]:]
 
 # --------- Voice --------
-def listen(seconds=6):
+def listen(seconds=RECORD_SECONDS, stop=None):
     import sounddevice as sd
     rate = 16000
     audio = sd.rec(int(seconds * rate), samplerate=rate, channels=1,
                     dtype="int16")
     sd.wait()
+    if stop and stop.is_set():
+        return ""  # cancelled: nothing is uploaded
     path = Path(tempfile.gettempdir()) / "hommie_voice.wav"
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
@@ -401,7 +454,7 @@ def gui():
             return
         busy.set()
         entry.delete(0, "end")
-        show("You", text) if text else show("HOMMIE", "Listening for 6 seconds...")
+        show("You", text) if text else show("HOMMIE", f"Listening for {RECORD_SECONDS} seconds...")
         threading.Thread(target=work, args=(text,), daemon=True).start()
 
     entry.bind("<Return>", lambda e: start(entry.get().strip()))
@@ -411,31 +464,39 @@ def gui():
     tk.Checkbutton(bar, text="Speak", variable=voice_on).pack(side="left")
 
     def poll():
-        while not events.empty():
-            kind, value = events.get()
-            if kind == "confirm":
-                action, answer = value
-                shown = action[:1500]
-                if len(action) > 1500:
-                    shown += (f"\n\n[WARNING: {len(action) - 1500} more characters "
-                              "are hidden. Choose No unless you trust them.]")
-                answer.put(messagebox.askyesno(
-                    "Allow this Action?", shown, default="no"
-                ))
-            elif kind == "you":
-                show("you", value)
-            else:
-                show("HOMMIE", value)
-                if voice_on.get():
-                    speak(value)
-        root.after(100, poll)
+        try:
+            while not events.empty():
+                kind, value = events.get()
+                if kind == "confirm":
+                    action, answer = value
+                    shown = action[:1500]
+                    if len(action) > 1500:
+                        shown += (f"\n\n[WARNING: {len(action) - 1500} more characters "
+                                  "are hidden. Choose No unless you trust them.]")
+                    allowed = False
+                    try:
+                        allowed = messagebox.askyesno(
+                            "Allow this Action?", shown, default="no"
+                        )
+                    finally:
+                        answer.put(allowed)
+                elif kind == "you":
+                    show("you", value)
+                else:
+                    show("HOMMIE", value)
+                    if voice_on.get():
+                        speak(value)
+        finally:  # keep polling even if one message fails
+            root.after(100, poll)
 
     def reminders():
-        for note in due_reminders():
-            show("Reminder", note)
-            root.bell()
-            root.after(0, messagebox.showinfo, "Reminder", note)
-        root.after(20000, reminders)
+        try:
+            for note in due_reminders():
+                show("Reminder", note)
+                root.bell()
+                root.after(0, messagebox.showinfo, "Reminder", note)
+        finally:
+            root.after(20000, reminders)
 
     poll()
     reminders()
@@ -445,18 +506,30 @@ def gui():
 def cli():
     bot = Assistant(lambda a: input(f"\nAllow?\n{a}\n[y/N] ").lower() == "y")
     print("HOMMIE . Type exit to QUIT.")
+
+    def reminders():  # runs in the background, so input() doesn't delay them
+        while True:
+            try:
+                for note in due_reminders():
+                    print(f"\nREMINDER: {note}")
+            except Exception as e:
+                print(f"\nReminders stopped: {e}")
+                return
+            time.sleep(20)
+
+    threading.Thread(target=reminders, daemon=True).start()
     while True:
-        for note in due_reminders():
-            print("REMINDER:", note)
         text = input("\nYou: ").strip()
         if text.lower() in ("exit", "quit"):
             break
         if text:
             print("HOMMIE:", bot.ask(text))
 
+def make_client():
+    if not API_KEY:
+        sys.exit("Add GROQ_API_KEY to a .env file. See README.md")
+    return OpenAI(api_key=API_KEY, base_url=BASE_URL)
+
 if __name__ == "__main__":
-    key = os.getenv("GROQ_API_KEY")
-    if not key:
-        sys.exit("Set GROQ_API_KEY first. See the README.md")
-    client = OpenAI(api_key=key, base_url="https://api.groq.com/openai/v1")
+    client = make_client()
     cli() if "--cli" in sys.argv else gui()

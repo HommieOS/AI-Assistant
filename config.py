@@ -17,7 +17,7 @@ VISION_MODEL = os.getenv("VISION_MODEL", "qwen/qwen3.8-27b")
 STT_MODEL = os.getenv("STT_MODEL", "whisper-large-v3-turbo")
 MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1500"))
 MAX_STEPS = int(os.getenv("MAX_STEPS", "6"))
-HISTORY_TURNS = int(os.getenv("HISTORY_TURNS" "3"))
+HISTORY_TURNS = int(os.getenv("HISTORY_TURNS", "3"))
 RECORD_SECONDS = int(os.getenv("RECORD_SECONDS", "6"))
 PORT = int(os.getenv("PORT", "8765"))
 

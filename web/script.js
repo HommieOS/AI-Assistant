@@ -84,9 +84,23 @@ function show(who,text){
     $('log').append(m);
     $('chat').scrollTop=1e9;
 }
+
+let job=0;
+function cancel(){
+    job++;state='idle';
+    speechSynthesis.cancel();
+    api('/cancel');
+}
+setInterval(()=>{
+    const busy=state!='idle';
+    $('send').textContent=busy?'\u25a0':'\u27a4';
+    $('send').title=busy?'Stop':'Send';
+},100);
+
 function reply(text){
+    const id=job;
     show('AI',text);state='talking'
-    const done=()=>state='idle';
+    const done=()=>{if(id===job)state='idle'};
     if(!$('voice').checked)return setTimeout(done,Math.min(6000,1000+text.length*30));
     const u=new SpeechSynthesisUtterance(text.slice(0,600));
     u.onboundary=()=>word=1;u.onend=u.onerror=done;
@@ -99,6 +113,7 @@ function online(ok){
 async function poll() {
     try{
         for(const e of await api('/poll')){
+            if(e.type!='reminder'&&e.id!==job)continue; //from a cancelled request
             if(e.type=='state')state=e.text;
             else if(e.type=='you')show('You',e.text);
             else if(e.type=='ai')reply(e.text);
@@ -112,15 +127,15 @@ async function poll() {
 function send(text){
     text=text.trim();
     if(!text||state!='idle')return;
-    show('You',text);state='thinking';$('q').value='';api('/ask',{text});
+    show('You',text);state='thinking';$('q').value='';api('/ask',{text,id:++job});
 }
-function talk(){if(state=='idle'){state='listening';api('/listen')}}
+function talk(){if(state=='idle'){state='listening';api('/listen',{id:++job})}}
 const answer=ok=>{$('ask').close();api('/confirm',{ok})};
 $('yes').onclick=()=>answer(true);
 $('no').onclick=()=>answer(false);
 $('ask').oncancel=()=>api('/confirm',{ok:false});
 $('q').onkeydown=e=>{if(e.key=='Enter')send($('q').value)};
-$('send').onclick=()=>send($('q').value);
+$('send').onclick=()=>state=='idle'?send($('q').value):cancel();
 $('mic').onclick=talk;
 for(const b of document.querySelectorAll('[data-ask]'))b.onclick=()=>{
     const a=b.dataset.ask;
@@ -129,5 +144,5 @@ for(const b of document.querySelectorAll('[data-ask]'))b.onclick=()=>{
 $('gear').onclick=()=>$('settings').showModal();
 $('done').onclick=()=>$('settings').close();
 $('clear').onclick=()=>{$('log').textContent='';$('welcome').hidden=false;$('settings').close()};
-$('quiet').onclick=()=>{speechSynthesis.cancel();state='idle'};
+$('quiet').onclick=()=>cancel;
 poll();
