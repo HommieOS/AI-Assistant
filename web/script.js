@@ -83,11 +83,18 @@ function show(who,text){
     m.textContent=who=='Reminder'?'Reminder: '+text:text;
     $('log').append(m);
     $('chat').scrollTop=1e9;
+    return m;
+}
+let live=null; // bubble that is still streaming
+function stream(part){
+    if(!live)live=show('AI','');
+    live.textContent+=part;
+    $('chat').scrollTop=1e9;
 }
 
 let job=0;
 function cancel(){
-    job++;state='idle';
+    job++;state='idle';live=null;
     speechSynthesis.cancel();
     api('/cancel');
 }
@@ -99,7 +106,8 @@ setInterval(()=>{
 
 function reply(text){
     const id=job;
-    show('AI',text);state='talking'
+    if(live)live.textContent=text;else show('AI',text);
+    live=null;state='talking'
     const done=()=>{if(id===job)state='idle'};
     if(!$('voice').checked)return setTimeout(done,Math.min(6000,1000+text.length*30));
     const u=new SpeechSynthesisUtterance(text.slice(0,600));
@@ -115,6 +123,7 @@ async function poll() {
         for(const e of await api('/poll')){
             if(e.type!='reminder'&&e.id!==job)continue; //from a cancelled request
             if(e.type=='state')state=e.text;
+            else if(e.type=='delta')stream(e.text);
             else if(e.type=='you')show('You',e.text);
             else if(e.type=='ai')reply(e.text);
             else if(e.type=='reminder')show('Reminder',e.text);
@@ -122,7 +131,7 @@ async function poll() {
         }
         online(true);
     }catch{online(false)}
-    setTimeout(poll,300);
+    setTimeout(poll,120);
 }
 function send(text){
     text=text.trim();
@@ -141,8 +150,80 @@ for(const b of document.querySelectorAll('[data-ask]'))b.onclick=()=>{
     const a=b.dataset.ask;
     if(a=='voice')talk();else if(a)send(a);else $('q').focus();
 };
-$('gear').onclick=()=>$('settings').showModal();
+$('gear').onclick=async()=>{
+    $('settings').showModal();
+    const u=await api('/usage');
+    $('settings').querySelector('h3').textContent=
+        'Settings - today: '+u.requests+' requests, '+u.tokens+' tokens';
+};
 $('done').onclick=()=>$('settings').close();
 $('clear').onclick=()=>{$('log').textContent='';$('welcome').hidden=false;$('settings').close()};
-$('quiet').onclick=()=>cancel;
+$('quiet').onclick=cancel;
 poll();
+
+// ------------------memory -------
+const box=document.createElement('div');
+box.style.cssText='max-height:40vh;overflow:auto;margin:12px 0';
+$('settings').insertBefore(box,$('done'));
+async function memory(){
+    const items=await api('/memory');
+    box.textContent=items.length?'':'Nothing saved yet.';
+    for(const m of items){
+        const row=document.createElement('p'),del=document.createElement('button');
+        row.textContent=m.label+' ';del.textContent='Delete';
+        del.onclick=async()=>{
+            if(del.textContent=='Delete'){del.textContent='Sure?';return}
+            await api('/forget',{kind:m.kind,id:m.id});
+            if(m.kind=='chats'){$('log').textContent='';$('welcome').hidden=false}
+            memory();
+        };
+        row.append(del);box.append(row);
+    }
+}
+const openSettings=$('gear').onclick;
+$('gear').onclick=async()=>{openSettings();memory()};
+api('/history').then(list=>{
+    for(const m of list)show(m.role=='user'?'You':'AI',m.content);
+});
+
+// --------- home screen and import------
+const hour=new Date().getHours();
+$('hello').firstChild.textContent=hour<12?'Morning, ':hour<17?'Afternoon, ':'Evening, ';
+function fill(text){$('q').value=text;$('q').focus()}
+for(const b of document.querySelectorAll('[data-fill'))b.onclick= () =>fill(b.dataset.fill);
+$('home').onclick=()=>$('welcome').hidden=false;
+$('chatnav').onclick=()=>{$('welcome').hidden=true;$('q').focus()};
+function list(id,rows,empty){
+    $(id).textContent='';
+    for(const text of rows.length?rows:[empty]){
+        const line=document.createElement('p');
+        line.textContent=text;$(id).append(line);
+    }
+}
+async function dashboard(){
+    try{
+        const d=await api('/dashboard');
+        list('reminders',d.reminders,'No reminders');
+        list('projects',d.projects.map(p=>p[0]+': '+p[1]),'No project notes yet');
+        list('usage',[d.usage.requests+' requests',d.usage.tokens+' tokens'],'');
+        $('model').textContent=d.model;
+    }catch{}
+    setTimeout(dashboard,5000);
+}
+dashboard();
+$('import').onclick=()=>$('file').click();
+$('file').onchange=()=>{
+    const f=$('file').files[0];$('file').value='';
+    if(!f)return;
+    if(f.size>10*1024*1024)return show('AI','That file is larger than 10 MB.');
+    const reader=new FileReader();
+    reader.onload=async()=>{
+        try{
+            const r=await api('/upload',{name:f.name,data:reader.result.split(',')[1]||''});
+            if(r.error)return show('AI',r.error);
+            show('AI','Imported to '+r.path+(r.searchable?'. Ask me about it.':'. Saved, but I cannot read this file type.'));
+            if(r.searchable)fill('Read '+r.path+' and summarise it');
+        }catch{show('AI','The import failed.')}
+    };
+    reader.readAsDataURL(f);
+}

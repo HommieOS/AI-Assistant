@@ -3,6 +3,14 @@ import sqlite3
 import time
 
 TABLES = {
+    "messages": (["id", "role", "text"],
+                 "CREATE TABLE messages(id INTEGER PRIMARY KEY, "
+                 "role TEXT, text TEXT)"),
+    "projects": (["id", "name", "note"],
+                 "CREATE TABLE projects(id INTEGER PRIMARY KEY, "
+                 "name TEXT, note TEXT)"),
+    "usage": (["day", "tokens"],
+              "CREATE TABLE usage(day TEXT, tokens INTEGER)"),
     "facts": (["id", "fact"],
               "CREATE TABLE facts(id INTEGER PRIMARY KEY, fact TEXT)"),
     "reminders": (["id", "due", "note"],

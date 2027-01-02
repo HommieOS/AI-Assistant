@@ -1,10 +1,12 @@
-""" HOMMIE'S web window. Run: python app.py """
+""" HOMMIE'S web window."""
 import json, os, queue, secrets, subprocess, threading, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import assistant as core
-from config import PORT
+from config import HISTORY_TURNS, PORT
+from memory import store
+from tools import importer
 
 WEB = Path(__file__).parent / "web"
 TOKEN = secrets.token_urlsafe(24)
@@ -50,7 +52,8 @@ def work(text, stop, job):
                     return
                 emit("you", text)
             emit("state", "thinking")
-            emit("ai", bot.ask(text, stop))
+            emit("ai", bot.ask(text, stop,
+                               lambda part: emit("delta", part)))
         except Exception as e:
             emit("ai", f"Error: {e}")
 
@@ -92,6 +95,8 @@ class Handler(BaseHTTPRequestHandler):
         if not (self.local() and self.headers.get("X-Token") == TOKEN):
             return self.send(b"", code=403)
         size = int(self.headers.get("Content-Length", 0))
+        if size > 2 * importer.LIMIT:
+            return self.send(b"", code=413)
         data = json.loads(self.rfile.read(size) or "{}")
         out = []
         global stop
@@ -104,6 +109,21 @@ class Handler(BaseHTTPRequestHandler):
             cancel()
         elif self.path == "/confirm":
             answers.put(data.get("ok") is True)
+        elif self.path == "/history":
+            out = store.recent(10)
+        elif self.path == "/memory":
+            out = store.listening()
+        elif self.path == "/forget":
+            with busy: # wait for any running requests
+                store.delete(data.get("kind"), data.get("id"))
+                bot.history = []
+        elif self.path == "/upload":
+            out = importer.save(core.sql, data.get("name", ""),
+                                data.get("data", ""))
+        elif self.path == "/dashboard":
+            out = importer.dashboard(core.sql, core.usage_today())
+        elif self.path == "/usage":
+            out = core.usage_today()
         elif self.path == "/poll":
             out = [{"type": "reminder", "text": n}
                    for n in core.due_reminders()]
